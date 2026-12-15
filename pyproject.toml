@@ -1,0 +1,97 @@
+[project]
+name = "sd-core"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Adrien Ventugol", email = "ventugol.adrien@gmail.com" }
+]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "sd-models",
+    "accelerate==1.12.0",
+    "compel==2.4.0",
+    "comfy-kitchen==0.2.33",
+    "diffusers==0.41.0",
+    "huggingface-hub>=1.32,<2",
+    "pillow==12.1.1",
+    "pydantic==2.12.5",
+    "safetensors==0.8.0",
+    "transformers==5.17.0",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "cuda-bindings==12.9.4",
+    "cuda-pathfinder==1.3.4",
+    "torch==2.9.1",
+    "torchaudio==2.9.1",
+    "torchvision==0.24.1",
+    "triton==3.5.1 ; sys_platform != 'win32'",
+]
+rocm = [
+    "torch==2.9.1",
+    "torchaudio==2.9.0",
+    "torchvision==0.24.0",
+    "triton==3.5.1 ; sys_platform != 'win32'",
+    "flash-attn==2.8.3",
+]
+spatial = [
+    "controlnet-aux==0.0.10",
+    "numpy>=1.26,<3",
+    "opencv-python-headless==4.13.0.92",
+]
+
+[project.scripts]
+flux_fp8_t2i = "sd_core.cli:flux_fp8_t2i"
+flux_fp8_i2i = "sd_core.cli:flux_fp8_i2i"
+krea2_fp8_t2i = "sd_core.cli:krea2_fp8_t2i"
+krea2_fp8_i2i = "sd_core.cli:krea2_fp8_i2i"
+sdxl_t2i = "sd_core.cli:sdxl_t2i"
+sdxl_i2i = "sd_core.cli:sdxl_i2i"
+minimax_fp8_t2v = "sd_core.cli:minimax_fp8_t2v"
+minimax_fp8_i2v = "sd_core.cli:minimax_fp8_i2v"
+upscale = "sd_core.cli:upscale"
+depth_map = "sd_core.cli:depth_map"
+canny_edges = "sd_core.cli:canny_edges"
+pose_map = "sd_core.cli:pose_map"
+
+[tool.uv]
+# Compel declares Notebook, but SDXL conditioning does not use it.
+exclude-dependencies = ["notebook"]
+conflicts = [
+    [
+        { extra = "cuda" },
+        { extra = "rocm" },
+    ],
+]
+
+[tool.uv.sources]
+sd-models = { path = "../sd-models", editable = true }
+torch = [
+    { index = "pytorch-cuda", extra = "cuda" },
+    { path = "/home/adrien/torch-2.9.1+rocm7.2.0.lw.git7e1940d4-cp312-cp312-linux_x86_64.whl", extra = "rocm" },
+]
+torchaudio = [
+    { index = "pytorch-cuda", extra = "cuda" },
+    { path = "/home/adrien/torchaudio-2.9.0+rocm7.2.0.gite3c6ee2b-cp312-cp312-linux_x86_64.whl", extra = "rocm" },
+]
+torchvision = [
+    { index = "pytorch-cuda", extra = "cuda" },
+    { path = "/home/adrien/torchvision-0.24.0+rocm7.2.1.gitb919bd0c-cp312-cp312-linux_x86_64.whl", extra = "rocm" },
+]
+triton = [
+    { path = "/home/adrien/triton-3.5.1+rocm7.2.0.gita272dfa8-cp312-cp312-linux_x86_64.whl", extra = "rocm" },
+]
+flash-attn = [
+    { path = "/home/adrien/flash_attn-2.8.3-py3-none-any.whl", extra = "rocm" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[build-system]
+requires = ["uv_build>=0.10.8,<0.11.0"]
+build-backend = "uv_build"
