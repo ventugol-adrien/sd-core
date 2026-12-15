@@ -1,0 +1,12 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: ventugol-adrien/sd/.github/workflows/release.yml@main
