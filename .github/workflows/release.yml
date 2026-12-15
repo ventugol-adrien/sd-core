@@ -1,6 +1,7 @@
 name: Build and release
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -9,4 +10,5 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     uses: ventugol-adrien/sd/.github/workflows/release.yml@main
