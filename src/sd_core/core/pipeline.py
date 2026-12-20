@@ -1,3 +1,4 @@
+import os
 from configparser import ConfigParser
 from pathlib import Path
 from typing import Self
@@ -9,7 +10,9 @@ from sd_models.models import ImageSettings
 
 from sd_core.tasks.upscale import upscale
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / ".config" / "presets.ini"
+DEFAULT_CONFIG = Path(os.environ.get(
+    "SD_PRESETS", Path(__file__).resolve().parents[3] / ".config" / "presets.ini"
+))
 
 
 class Pipeline[S: BaseModel]:

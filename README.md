@@ -6,6 +6,44 @@ this directory. Add `--extra spatial` to install image-map tasks. The local
 The ROCm profile uses local wheels. Relative model paths are checked under `~/.local/share/`, then `~/`,
 then `/`. Absolute and `~/` paths are used directly.
 
+## FastAPI router
+
+`sd_core.server.router` exposes one multipart `POST` endpoint for each CLI
+command: `/flux_fp8_t2i`, `/flux_fp8_i2i`, `/krea2_fp8_t2i`,
+`/krea2_fp8_i2i`, `/sdxl_t2i`, `/sdxl_i2i`, `/minimax_fp8_t2v`,
+`/minimax_fp8_i2v`, `/upscale`, `/depth_map`, `/canny_edges`, `/pose_map`,
+and `/cleanup`. `POST /cleanup` releases cached models and GPU cache without
+stopping the application.
+Mount the router in an application:
+
+```python
+from fastapi import FastAPI
+from sd_core.server import router
+
+app = FastAPI()
+app.include_router(router, prefix="/sd")
+```
+
+Install the optional server dependencies with `uv sync --extra rocm --extra server`
+or `uv sync --extra cuda --extra server`.
+
+Generation settings are multipart form fields with the same names as the CLI
+options (hyphenated options use hyphens, such as `batch-size` and
+`negative-prompt`). Image-to-image endpoints accept repeated `init-image`
+file fields; `upscale` accepts repeated `images` file fields, and map endpoints
+accept one `image` file field. The `output` field controls the download name,
+not a path written by the server. A single image or video is returned as a
+streamed file; batches are streamed as a ZIP containing numbered images.
+MiniMax routes return MP4 streams and require `ffmpeg` with `libx264`.
+
+For example:
+
+```bash
+curl -X POST http://localhost:8000/sd/flux_fp8_i2i \
+  -F prompt="A green apple" -F seed=42 -F strength=0.5 \
+  -F init-image=@apple.png --output green.png
+```
+
 ## ROCm TunableOp
 
 The CLI and Python API read the local `.config/runtime.ini` once before

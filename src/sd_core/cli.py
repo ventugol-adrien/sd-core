@@ -156,10 +156,15 @@ def depth_map() -> None:
     _save_map(generate_depth_map(args.image), args.output)
 
 
-def canny_edges() -> None:
+def _canny_parser() -> ArgumentParser:
     parser = _map_parser("Generate Canny edges", "canny.png")
     parser.add_argument("--low-threshold", type=int, default=100)
     parser.add_argument("--high-threshold", type=int, default=200)
+    return parser
+
+
+def canny_edges() -> None:
+    parser = _canny_parser()
     args = parser.parse_args()
     _save_map(
         generate_canny_edges(
@@ -226,12 +231,17 @@ def minimax_fp8_i2v() -> None:
     _save_video(frames, args.output)
 
 
-def upscale() -> None:
+def _upscale_parser() -> ArgumentParser:
     parser = ArgumentParser(description="Real-ESRGAN x4plus image upscaling", allow_abbrev=False)
     parser.add_argument("images", type=Path, nargs="+")
     parser.add_argument("--scale", type=float, default=4)
     parser.add_argument("--model-path", type=Path, default=DEFAULT_UPSCALER)
     parser.add_argument("--output", type=Path, default=Path("upscaled.png"))
+    return parser
+
+
+def upscale() -> None:
+    parser = _upscale_parser()
     args = parser.parse_args()
     try:
         images = upscale_images(args.images, scale=args.scale, model_path=args.model_path)

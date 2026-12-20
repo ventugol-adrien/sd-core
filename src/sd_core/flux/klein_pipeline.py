@@ -25,7 +25,7 @@ def _prepare[P: Flux2KleinPipeline](
     seed = resolve_seed(context.seed)
     generator = torch.Generator(device=generator_device).manual_seed(seed)
     embeddings = loader.encode_prompt(components, prompt)
-    # Release the encoder before mapping the FP8 checkpoint.
+    # Collect prompt-encoding activations before mapping the FP8 checkpoint.
     gc.collect()
     pipe = loader.load_pipeline(components, checkpoint, settings.vae_tiling, pipeline_type)
     return pipe, dict(
@@ -41,7 +41,7 @@ def _prepare[P: Flux2KleinPipeline](
 
 @inference_scope()
 def run_t2i(context: FluxContext, prompt: str) -> list[Image.Image]:
-    pipe, options = _prepare(context, prompt, Flux2KleinPipeline, "cpu")
+    pipe, options = _prepare(context, prompt, SequentialKleinPipeline, "cpu")
     pipe.to("cuda")
     with attention_context():
         return pipe(output_type="pil", **options).images
@@ -99,12 +99,15 @@ class SequentialKleinPipeline(Flux2KleinPipeline):
             kwargs["latents"], kwargs["sigmas"] = partial_denoise(
                 self.scheduler, canvas, settings.strength, settings.steps, generator
             )
-        latents = self(
-            image=images, generator=generator, output_type="latent", **kwargs
-        ).images
-        self.transformer = None
-        gc.collect()
-        torch.cuda.empty_cache()
-        self.vae.to("cuda")
+        transformer = self.transformer
+        try:
+            latents = self(
+                image=images, generator=generator, output_type="latent", **kwargs
+            ).images
+        finally:
+            transformer.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+            self.vae.to("cuda")
         decoded = self.vae.decode(latents, return_dict=False)[0]
         return self.image_processor.postprocess(decoded, output_type="pil")

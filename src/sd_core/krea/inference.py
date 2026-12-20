@@ -39,23 +39,30 @@ def _canvas(
     generator: torch.Generator, image: Image.Image,
 ) -> tuple[torch.Tensor, list[float]]:
     vae = load_vae(base, settings)
+    vae.to("cuda")
     pipe = Krea2Pipeline(
         scheduler=scheduler, vae=vae, transformer=None, tokenizer=None,
         text_encoder=None, is_distilled=True,
     )
-    canvas = prepare_image(image, (settings.width, settings.height))
-    pixels = pipe.image_processor.preprocess(canvas).unsqueeze(2).to(vae.device, vae.dtype)
-    mean, std = _stats(vae)
-    encoded = (vae.encode(pixels).latent_dist.mode() - mean) / std
-    packed = pipe._pack_latents(
-        encoded, 1, vae.config.z_dim, encoded.shape[-2], encoded.shape[-1]
-    ).repeat_interleave(settings.batch_size, dim=0)
-    shifted, tail = partial_flow_schedule(
-        scheduler, packed.device, settings.strength, settings.steps, mu=1.15
-    )
-    sigma = shifted.to(packed)
-    noise = torch.randn(packed.shape, generator=generator, device=packed.device, dtype=packed.dtype)
-    return (1 - sigma) * packed + sigma * noise, tail
+    try:
+        canvas = prepare_image(image, (settings.width, settings.height))
+        pixels = pipe.image_processor.preprocess(canvas).unsqueeze(2).to(vae.device, vae.dtype)
+        mean, std = _stats(vae)
+        encoded = (vae.encode(pixels).latent_dist.mode() - mean) / std
+        packed = pipe._pack_latents(
+            encoded, 1, vae.config.z_dim, encoded.shape[-2], encoded.shape[-1]
+        ).repeat_interleave(settings.batch_size, dim=0)
+        shifted, tail = partial_flow_schedule(
+            scheduler, packed.device, settings.strength, settings.steps, mu=1.15
+        )
+        sigma = shifted.to(packed)
+        noise = torch.randn(
+            packed.shape, generator=generator, device=packed.device, dtype=packed.dtype
+        )
+        return (1 - sigma) * packed + sigma * noise, tail
+    finally:
+        vae.to("cpu")
+        torch.cuda.empty_cache()
 
 
 type Embeddings = tuple[torch.Tensor, torch.Tensor]
@@ -83,21 +90,26 @@ def _denoise(
     conditioning: tuple[Embeddings, Embeddings | None],
     latents: torch.Tensor | None = None, sigmas: list[float] | None = None,
 ) -> torch.Tensor:
+    transformer = load_transformer(base, checkpoint).to("cuda")
     pipe = Krea2Pipeline(
         scheduler=scheduler, vae=None, text_encoder=None, tokenizer=None,
-        transformer=load_transformer(base, checkpoint), is_distilled=True,
+        transformer=transformer, is_distilled=True,
     )
     (embeds, mask), negative = conditioning
-    with attention_context():
-        return pipe(
-            prompt_embeds=embeds.cuda(), prompt_embeds_mask=mask.cuda(),
-            negative_prompt_embeds=negative[0].cuda() if negative else None,
-            negative_prompt_embeds_mask=negative[1].cuda() if negative else None,
-            width=settings.width, height=settings.height, guidance_scale=settings.cfg,
-            num_images_per_prompt=settings.batch_size, generator=generator,
-            num_inference_steps=len(sigmas) if sigmas else settings.steps,
-            latents=latents, sigmas=sigmas, output_type="latent",
-        ).images.cpu()
+    try:
+        with attention_context():
+            return pipe(
+                prompt_embeds=embeds.cuda(), prompt_embeds_mask=mask.cuda(),
+                negative_prompt_embeds=negative[0].cuda() if negative else None,
+                negative_prompt_embeds_mask=negative[1].cuda() if negative else None,
+                width=settings.width, height=settings.height, guidance_scale=settings.cfg,
+                num_images_per_prompt=settings.batch_size, generator=generator,
+                num_inference_steps=len(sigmas) if sigmas else settings.steps,
+                latents=latents, sigmas=sigmas, output_type="latent",
+            ).images.cpu()
+    finally:
+        transformer.to("cpu")
+        torch.cuda.empty_cache()
 
 
 @inference_scope()
@@ -106,14 +118,21 @@ def _decode(
     packed: torch.Tensor,
 ) -> list[Image.Image]:
     vae = load_vae(base, settings)
+    vae.to("cuda")
     pipe = Krea2Pipeline(
         scheduler=scheduler, vae=vae, transformer=None, tokenizer=None,
         text_encoder=None, is_distilled=True,
     )
-    latents = pipe._unpack_latents(packed.to(vae.device, vae.dtype), settings.height, settings.width)
-    mean, std = _stats(vae)
-    pixels = vae.decode(latents * std + mean).sample[:, :, 0]
-    return pipe.image_processor.postprocess(pixels, output_type="pil")
+    try:
+        latents = pipe._unpack_latents(
+            packed.to(vae.device, vae.dtype), settings.height, settings.width
+        )
+        mean, std = _stats(vae)
+        pixels = vae.decode(latents * std + mean).sample[:, :, 0]
+        return pipe.image_processor.postprocess(pixels, output_type="pil")
+    finally:
+        vae.to("cpu")
+        torch.cuda.empty_cache()
 
 
 def run_t2i(context: KreaContext, prompt: str) -> list[Image.Image]:

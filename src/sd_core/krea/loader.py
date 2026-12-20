@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from transformers import AutoProcessor, AutoTokenizer, Qwen3VLModel
 
 from sd_core.core.fp8 import Fp8Linear
+from sd_core.core.model_cache import cached_model
 from sd_core.core.utils import resolve_model_path
 
 
@@ -32,49 +33,63 @@ class CompactTransformer(Krea2Transformer2DModel):
 
 
 def load_transformer(base: Path, checkpoint: Path) -> CompactTransformer:
-    config = CompactTransformer.load_config(base / "transformer", local_files_only=True)
-    with init_empty_weights():
-        model = CompactTransformer.from_config(config)
-    weights = convert_krea2_transformer_checkpoint_to_diffusers(
-        load_file(checkpoint, device="cuda")
-    )
-    for name, layer in list(model.named_modules()):
-        if not isinstance(layer, nn.Linear):
-            continue
-        weight = weights[f"{name}.weight"]
-        if weight.dtype != torch.float8_e4m3fn or weight.shape != layer.weight.shape:
-            raise ValueError(f"Incompatible Krea FP8 linear weight: {name}")
-        with torch.device("meta"):
-            replacement = Fp8Linear(layer.in_features, layer.out_features, layer.bias is not None)
-        model.set_submodule(name, replacement)
-        weights[f"{name}.weight_scale"] = torch.ones((), device=weight.device)
-    for name, target in model.state_dict().items():
-        value = weights[name]
-        if value.shape != target.shape and name.endswith("scale_shift_table"):
-            value = value.reshape(target.shape)
-        if target.dtype == torch.float8_e4m3fn or name.endswith(".weight_scale"):
-            weights[name] = value
-        else:
-            weights[name] = value.to(torch.bfloat16)
-    model.load_state_dict(weights, assign=True, strict=True)
-    return model.eval().to("cuda")
+    def load() -> CompactTransformer:
+        config = CompactTransformer.load_config(base / "transformer", local_files_only=True)
+        with init_empty_weights():
+            model = CompactTransformer.from_config(config)
+        weights = convert_krea2_transformer_checkpoint_to_diffusers(
+            load_file(checkpoint, device="cpu")
+        )
+        for name, layer in list(model.named_modules()):
+            if not isinstance(layer, nn.Linear):
+                continue
+            weight = weights[f"{name}.weight"]
+            if weight.dtype != torch.float8_e4m3fn or weight.shape != layer.weight.shape:
+                raise ValueError(f"Incompatible Krea FP8 linear weight: {name}")
+            with torch.device("meta"):
+                replacement = Fp8Linear(layer.in_features, layer.out_features, layer.bias is not None)
+            model.set_submodule(name, replacement)
+            weights[f"{name}.weight_scale"] = torch.ones((), device=weight.device)
+        for name, target in model.state_dict().items():
+            value = weights[name]
+            if value.shape != target.shape and name.endswith("scale_shift_table"):
+                value = value.reshape(target.shape)
+            if target.dtype == torch.float8_e4m3fn or name.endswith(".weight_scale"):
+                weights[name] = value
+            else:
+                weights[name] = value.to(torch.bfloat16)
+        model.load_state_dict(weights, assign=True, strict=True)
+        return model.eval().to("cpu")
+
+    return cached_model("krea2", ("transformer", base, checkpoint), load)
 
 
 def load_vae(base: Path, settings: KreaSettings) -> AutoencoderKLQwenImage:
-    vae = AutoencoderKLQwenImage.from_pretrained(
-        base / "vae", torch_dtype=torch.bfloat16, local_files_only=True
-    ).to("cuda")
+    def load() -> AutoencoderKLQwenImage:
+        return AutoencoderKLQwenImage.from_pretrained(
+            base / "vae", torch_dtype=torch.bfloat16, local_files_only=True
+        ).to("cpu")
+
+    vae = cached_model("krea2", ("vae", base), load)
     if settings.vae_tiling:
         vae.enable_tiling()
+    else:
+        vae.disable_tiling()
     return vae
 
 
 def encoder_pipeline(settings: KreaSettings, scheduler) -> Krea2Pipeline:
     path = resolve_model_path(settings.encoder_path / "config.json").parent
-    encoder = Qwen3VLModel.from_pretrained(path, dtype=torch.bfloat16, local_files_only=True)
-    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    def load_encoder():
+        encoder = Qwen3VLModel.from_pretrained(
+            path, dtype=torch.bfloat16, local_files_only=True
+        )
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        return encoder.eval(), tokenizer
+
+    encoder, tokenizer = cached_model("krea2", ("encoder", path), load_encoder)
     return Krea2Pipeline(
-        scheduler=scheduler, vae=None, text_encoder=encoder.eval(), tokenizer=tokenizer,
+        scheduler=scheduler, vae=None, text_encoder=encoder, tokenizer=tokenizer,
         transformer=None, is_distilled=True,
     )
 
@@ -82,7 +97,11 @@ def encoder_pipeline(settings: KreaSettings, scheduler) -> Krea2Pipeline:
 def encode_references(
     pipe: Krea2Pipeline, prompt: str, images: list[Image.Image]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    processor = AutoProcessor.from_pretrained(pipe.tokenizer.name_or_path, local_files_only=True)
+    path = Path(pipe.tokenizer.name_or_path)
+    processor = cached_model(
+        "krea2", ("processor", path),
+        lambda: AutoProcessor.from_pretrained(path, local_files_only=True),
+    )
     marker = "<|vision_start|><|image_pad|><|vision_end|>"
     tokens = processor(
         text=[pipe.prompt_template_encode_prefix + marker * len(images) + prompt],

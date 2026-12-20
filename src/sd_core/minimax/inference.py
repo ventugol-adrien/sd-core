@@ -20,6 +20,7 @@ from sd_models import MiniMaxSettings
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
 from sd_core.core.utils import attention_context, inference_scope, resolve_model_path, resolve_seed
+from sd_core.core.model_cache import cached_model
 from sd_core.minimax.clipproj import MiniMaxH3ClipProjEncoderPipeline, load_clip_projection
 from sd_core.minimax.loader import load_minimax_h3_transformer
 from sd_core.minimax.state import MiniMaxContext
@@ -51,32 +52,63 @@ def _encode(
     **inputs,
 ) -> PipelineState:
     path = resolve_model_path(settings.encoder_path / "config.json").parent
-    projection = load_clip_projection(
+    projection_path = (
         resolve_model_path(settings.clipproj_path) if settings.clipproj_path else None
+    )
+    projection_key = str(projection_path) if projection_path else "default"
+    projection = cached_model(
+        "minimax", ("clipproj", projection_key),
+        lambda: load_clip_projection(projection_path),
     ).to("cuda")
-    processor = Qwen3VLProcessor.from_pretrained(path, local_files_only=True)
-    encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-        path, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa"
-    ).eval().to("cuda")
-    pipe = MiniMaxH3ClipProjEncoderPipeline(blocks=block)
-    pipe._clipproj_tap = projection.tap
-    pipe.update_components(text_encoder=encoder, tokenizer=processor.tokenizer, processor=processor)
-    state = pipe(prompt=prompt, **inputs)
-    state.set("prompt_embeds", projection(state.get("prompt_embeds")).to(torch.bfloat16))
-    return state
+
+    def load_encoder():
+        processor = Qwen3VLProcessor.from_pretrained(path, local_files_only=True)
+        encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+            path, local_files_only=True, dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        ).eval()
+        return encoder, processor
+
+    encoder, processor = cached_model(
+        "minimax", ("encoder", path), load_encoder
+    )
+    encoder.to("cuda")
+    try:
+        pipe = MiniMaxH3ClipProjEncoderPipeline(blocks=block)
+        pipe._clipproj_tap = projection.tap
+        pipe.update_components(
+            text_encoder=encoder, tokenizer=processor.tokenizer, processor=processor
+        )
+        state = pipe(prompt=prompt, **inputs)
+        state.set(
+            "prompt_embeds", projection(state.get("prompt_embeds")).to(torch.bfloat16)
+        )
+        return state
+    finally:
+        encoder.to("cpu")
+        projection.to("cpu")
+        torch.cuda.empty_cache()
 
 
 def _vae(base: Path) -> AutoencoderKLMiniMaxH3:
-    return AutoencoderKLMiniMaxH3.from_pretrained(
-        base / "vae", local_files_only=True, torch_dtype=torch.bfloat16
-    ).eval().to("cuda")
+    return cached_model(
+        "minimax", ("vae", base),
+        lambda: AutoencoderKLMiniMaxH3.from_pretrained(
+            base / "vae", local_files_only=True, torch_dtype=torch.bfloat16
+        ).eval(),
+    )
 
 
 @inference_scope()
 def _keyframe(base: Path, image: Image.Image) -> list[torch.Tensor]:
     pipe = MiniMaxH3ModularPipeline(blocks=MiniMaxH3KeyframeVaeEncoderStep())
-    pipe.update_components(vae=_vae(base))
-    return pipe(keyframes=[image], output="condition_latents")
+    vae = _vae(base).to("cuda")
+    pipe.update_components(vae=vae)
+    try:
+        return pipe(keyframes=[image], output="condition_latents")
+    finally:
+        vae.to("cpu")
+        torch.cuda.empty_cache()
 
 
 @inference_scope()
@@ -88,18 +120,26 @@ def _denoise(
     settings = context.settings
     pipe = MiniMaxH3ModularPipeline(blocks=block)
     # Both streams share one transformer pass even when only the video is decoded.
+    transformer = cached_model(
+        "minimax", ("transformer", checkpoint),
+        lambda: load_minimax_h3_transformer(checkpoint, device="cpu"),
+    ).to("cuda")
     pipe.update_components(
-        transformer=load_minimax_h3_transformer(checkpoint, device="cuda"),
+        transformer=transformer,
         scheduler=MiniMaxH3Scheduler.from_pretrained(base / "scheduler", local_files_only=True),
         audio_scheduler=MiniMaxH3Scheduler.from_pretrained(base / "audio_scheduler", local_files_only=True),
     )
     generator = torch.Generator(device="cuda").manual_seed(resolve_seed(context.seed))
-    with attention_context():
-        latents = pipe(
-            prompt_embeds=state.get("prompt_embeds"), text_token_tags=state.get("text_token_tags"),
-            height=settings.height, width=settings.width, num_frames=settings.frames,
-            num_inference_steps=settings.steps, generator=generator, output="latents", **inputs,
-        )
+    try:
+        with attention_context():
+            latents = pipe(
+                prompt_embeds=state.get("prompt_embeds"), text_token_tags=state.get("text_token_tags"),
+                height=settings.height, width=settings.width, num_frames=settings.frames,
+                num_inference_steps=settings.steps, generator=generator, output="latents", **inputs,
+            )
+    finally:
+        transformer.to("cpu")
+        torch.cuda.empty_cache()
     if not torch.isfinite(latents).all():
         raise RuntimeError("MiniMax-H3 generated non-finite video latents")
     return latents
@@ -108,8 +148,13 @@ def _denoise(
 @inference_scope()
 def _decode(base: Path, latents: torch.Tensor, settings: MiniMaxSettings) -> list[Image.Image]:
     pipe = MiniMaxH3ModularPipeline(blocks=MiniMaxH3VideoDecodeStep())
-    pipe.update_components(vae=_vae(base))
-    video = pipe(latents=latents, output_type="pt", output="videos")[0]
+    vae = _vae(base).to("cuda")
+    pipe.update_components(vae=vae)
+    try:
+        video = pipe(latents=latents, output_type="pt", output="videos")[0]
+    finally:
+        vae.to("cpu")
+        torch.cuda.empty_cache()
     if video.shape != (settings.frames, 3, settings.height, settings.width):
         raise RuntimeError(f"Unexpected MiniMax-H3 output shape: {tuple(video.shape)}")
     if not torch.isfinite(video).all():

@@ -11,37 +11,52 @@ from torch import nn
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from sd_core.core.fp8 import Fp8Linear
+from sd_core.core.model_cache import cached_model
 
 FLUX_DTYPE = torch.bfloat16
 FLUX_KLEIN_HIDDEN_LAYERS = (9, 18, 27)
 
 
 def encode_prompt(components: Path, prompt: str) -> torch.Tensor:
-    tokenizer = AutoTokenizer.from_pretrained(
-        components / "tokenizer", local_files_only=True
+    def load_encoder():
+        tokenizer = AutoTokenizer.from_pretrained(
+            components / "tokenizer", local_files_only=True
+        )
+        encoder = AutoModelForCausalLM.from_pretrained(
+            components / "text_encoder", dtype=FLUX_DTYPE, local_files_only=True
+        )
+        _truncate_flux_encoder(encoder, max(FLUX_KLEIN_HIDDEN_LAYERS) + 1)
+        return encoder, tokenizer
+
+    encoder, tokenizer = cached_model(
+        "flux", ("encoder", components), load_encoder
     )
-    encoder = AutoModelForCausalLM.from_pretrained(
-        components / "text_encoder", dtype=FLUX_DTYPE, local_files_only=True
-    )
-    _truncate_flux_encoder(encoder, max(FLUX_KLEIN_HIDDEN_LAYERS) + 1)
     return _klein_qwen3_embed(encoder, tokenizer, prompt)
 
 
 def load_pipeline[P: Flux2KleinPipeline](
     components: Path, checkpoint: Path, vae_tiling: bool, pipeline_type: type[P]
 ) -> P:
-    transformer = _load_flux_transformer_single_file(checkpoint, components)
-    pipe = pipeline_type.from_pretrained(
-        components,
-        text_encoder=None,
-        tokenizer=None,
-        transformer=transformer,
-        torch_dtype=FLUX_DTYPE,
-        local_files_only=True,
+    def load():
+        transformer = _load_flux_transformer_single_file(checkpoint, components)
+        pipe = pipeline_type.from_pretrained(
+            components,
+            text_encoder=None,
+            tokenizer=None,
+            transformer=transformer,
+            torch_dtype=FLUX_DTYPE,
+            local_files_only=True,
+        )
+        pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config)
+        return pipe
+
+    pipe = cached_model(
+        "flux", ("pipeline", pipeline_type, checkpoint, components), load
     )
-    pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config)
     if vae_tiling:
         pipe.vae.enable_tiling()
+    else:
+        pipe.vae.disable_tiling()
     return pipe
 
 

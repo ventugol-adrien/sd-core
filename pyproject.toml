@@ -1,6 +1,6 @@
 [project]
 name = "sd-core"
-version = "0.1.0"
+version = "0.3.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -40,6 +40,10 @@ spatial = [
     "controlnet-aux==0.0.10",
     "numpy>=1.26,<3",
     "opencv-python-headless==4.13.0.92",
+]
+server = [
+    "sd-models[fastapi]>=0.1.0",
+    "uvicorn>=0.34,<1",
 ]
 
 [project.scripts]

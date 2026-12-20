@@ -1,8 +1,11 @@
+import os
 from configparser import ConfigParser
 from pathlib import Path
 from threading import Lock
 
-DEFAULT_RUNTIME = Path(__file__).resolve().parents[3] / ".config" / "runtime.ini"
+DEFAULT_RUNTIME = Path(os.environ.get(
+    "SD_RUNTIME", Path(__file__).resolve().parents[3] / ".config" / "runtime.ini"
+))
 _lock = Lock()
 _initialized = False
 

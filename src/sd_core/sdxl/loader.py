@@ -14,6 +14,7 @@ from diffusers import (
 from sd_models import SdxlSettings
 
 from sd_core.core.utils import resolve_model_path
+from sd_core.core.model_cache import cached_model
 
 
 def needs_cpu_vae() -> bool:
@@ -61,8 +62,11 @@ def _load_checkpoint(
 
 
 def load_pipeline(settings: SdxlSettings) -> StableDiffusionXLPipeline:
-    pipe = _load_checkpoint(
-        resolve_model_path(settings.model_path), settings.save_pipeline
+    checkpoint = resolve_model_path(settings.model_path)
+    pipe = cached_model(
+        "sdxl",
+        ("checkpoint", checkpoint, settings.save_pipeline),
+        lambda: _load_checkpoint(checkpoint, settings.save_pipeline),
     )
     options: dict[str, str | bool] = {"prediction_type": settings.prediction_type}
     if settings.prediction_type == "v_prediction":
@@ -80,6 +84,9 @@ def load_pipeline(settings: SdxlSettings) -> StableDiffusionXLPipeline:
         pipe.vae.tile_sample_min_size = 1536
         pipe.vae.tile_latent_min_size = 1536 // pipe.vae_scale_factor
         pipe.vae.tile_overlap_factor = 0.375
+    else:
+        pipe.vae.disable_tiling()
+        pipe.vae.disable_slicing()
     return pipe.to("cuda")
 
 
