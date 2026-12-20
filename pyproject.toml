@@ -1,6 +1,6 @@
 [project]
 name = "sd-core"
-version = "0.3.0"
+version = "0.4.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -8,7 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "sd-models",
+    "sd-models>=0.3,<1",
     "accelerate==1.12.0",
     "compel==2.4.0",
     "comfy-kitchen==0.2.33",

@@ -1,12 +1,22 @@
 import shutil
 import subprocess
-from argparse import ArgumentParser, BooleanOptionalAction, Namespace
+from argparse import ArgumentParser, Namespace
 from configparser import Error as ConfigError
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from PIL import Image
-from sd_models.models import DEFAULT_UPSCALER
+from sd_models.cli import (
+    canny_parser,
+    flux_parser,
+    generation_parser,
+    image_inputs,
+    map_parser,
+    minimax_parser,
+    parser as generation_options_parser,
+    sdxl_parser,
+    upscale_parser,
+)
 
 from sd_core.core.pipeline import DEFAULT_CONFIG, Pipeline
 from sd_core.flux.pipeline import FluxPipeline
@@ -20,36 +30,15 @@ from sd_core.tasks.upscale import upscale as upscale_images
 
 
 def _generation_parser(description: str, preset: str, output: str) -> ArgumentParser:
-    parser = ArgumentParser(description=description, allow_abbrev=False)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--preset", default=preset)
-    parser.add_argument("--width", type=int, help="Output width")
-    parser.add_argument("--height", type=int, help="Output height")
-    parser.add_argument("--steps", type=int, help="Number of inference steps")
-    parser.add_argument("--prompt", required=True, help="Generation prompt")
-    parser.add_argument("--seed", type=int, default=-1, help="Random seed")
-    parser.add_argument("--output", type=Path, default=Path(output))
-    return parser
+    return generation_parser(description, preset, output, DEFAULT_CONFIG)
 
 
 def _parser(description: str, preset: str) -> ArgumentParser:
-    parser = _generation_parser(description, preset, f"{preset}.png")
-    parser.add_argument("--cfg", type=float, help="Guidance scale")
-    parser.add_argument("--batch-size", "--batch_size", type=int, help="Batch size")
-    parser.add_argument("--vae-tiling", "--vae_tiling", action=BooleanOptionalAction)
-    parser.add_argument(
-        "--upscale", type=float, nargs="?", const=4,
-        help="Scale outputs (1 disables, bare flag uses 4)",
-    )
-    parser.add_argument("--upscale-model-path", type=Path)
-    return parser
+    return generation_options_parser(description, preset, DEFAULT_CONFIG)
 
 
 def _flux_parser(description: str) -> ArgumentParser:
-    parser = _parser(description, "flux_fp8")
-    parser.add_argument("--model", choices=["flux_fp8"])
-    parser.add_argument("--sequential", action="store_true", default=None)
-    return parser
+    return flux_parser(description, DEFAULT_CONFIG)
 
 
 def _load[P: Pipeline](parser: ArgumentParser, family: type[P]) -> tuple[P, Namespace]:
@@ -84,11 +73,7 @@ def flux_fp8_t2i() -> None:
 
 
 def _image_inputs(parser: ArgumentParser) -> None:
-    parser.add_argument(
-        "--init-image", type=Path, action="append", required=True,
-        help="Repeat for additional references",
-    )
-    parser.add_argument("--strength", type=float, help="Denoising strength (0 to 1)")
+    image_inputs(parser)
 
 
 def flux_fp8_i2i() -> None:
@@ -113,11 +98,7 @@ def krea2_fp8_i2i() -> None:
 
 
 def _sdxl_parser(description: str) -> ArgumentParser:
-    parser = _parser(description, "sdxl_juggernaut")
-    parser.add_argument("--negative-prompt")
-    parser.add_argument("--scheduler", choices=["dpmpp_2m", "euler"])
-    parser.add_argument("--prediction-type", choices=["epsilon", "v_prediction"])
-    return parser
+    return sdxl_parser(description, DEFAULT_CONFIG)
 
 
 def sdxl_t2i() -> None:
@@ -139,10 +120,7 @@ def sdxl_i2i() -> None:
 
 
 def _map_parser(description: str, output: str) -> ArgumentParser:
-    parser = ArgumentParser(description=description, allow_abbrev=False)
-    parser.add_argument("image", type=Path, help="Input image")
-    parser.add_argument("--output", type=Path, default=Path(output))
-    return parser
+    return map_parser(description, output)
 
 
 def _save_map(image: Image.Image, output: Path) -> None:
@@ -157,10 +135,7 @@ def depth_map() -> None:
 
 
 def _canny_parser() -> ArgumentParser:
-    parser = _map_parser("Generate Canny edges", "canny.png")
-    parser.add_argument("--low-threshold", type=int, default=100)
-    parser.add_argument("--high-threshold", type=int, default=200)
-    return parser
+    return canny_parser()
 
 
 def canny_edges() -> None:
@@ -181,9 +156,7 @@ def pose_map() -> None:
 
 
 def _minimax_parser(description: str, output: str) -> ArgumentParser:
-    parser = _generation_parser(description, "minimax_fp8", output)
-    parser.add_argument("--frames", type=int, help="124 to 345 frames in increments of 17")
-    return parser
+    return minimax_parser(description, output, DEFAULT_CONFIG)
 
 
 def _load_video(parser: ArgumentParser) -> tuple[MiniMaxPipeline, Namespace]:
@@ -232,12 +205,7 @@ def minimax_fp8_i2v() -> None:
 
 
 def _upscale_parser() -> ArgumentParser:
-    parser = ArgumentParser(description="Real-ESRGAN x4plus image upscaling", allow_abbrev=False)
-    parser.add_argument("images", type=Path, nargs="+")
-    parser.add_argument("--scale", type=float, default=4)
-    parser.add_argument("--model-path", type=Path, default=DEFAULT_UPSCALER)
-    parser.add_argument("--output", type=Path, default=Path("upscaled.png"))
-    return parser
+    return upscale_parser()
 
 
 def upscale() -> None:
