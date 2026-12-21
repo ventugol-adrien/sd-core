@@ -1,4 +1,4 @@
-# sd-core: Flux FP8, Krea 2 FP8, SDXL and MiniMax-H3
+# sd-core: Flux FP8, Krea 2 FP8, MOSS and Qwen INT8, SDXL and MiniMax-H3
 
 Use Python 3.12 and `uv sync --extra rocm` or `uv sync --extra cuda` from
 this directory. Add `--extra spatial` to install image-map tasks. The local
@@ -6,10 +6,53 @@ this directory. Add `--extra spatial` to install image-map tasks. The local
 The ROCm profile uses local wheels. Relative model paths are checked under `~/.local/share/`, then `~/`,
 then `/`. Absolute and `~/` paths are used directly.
 
+## MOSS-Image Base and Qwen-Image-2.1 INT8
+
+The [MOSS](src/sd_core/moss/) and [Qwen 2.1](src/sd_core/qwen21/) pipelines
+each handle their own components and editing behavior. They share the
+[INT8 weight loader](src/sd_core/core/int8.py).
+
+Set `model_path` and `encoder_path` to local INT8 checkpoints, for example
+`/path/to/transformer-int8.safetensors` and `/path/to/encoder-int8.safetensors`.
+Use a standard Qwen3.5-9B encoder for MOSS or a standard Qwen3-VL-8B encoder
+with its vision tower for Qwen-Image-2.1. Both support Comfy INT8 ConvRot
+with group size 256.
+
+Set `components_path` to the local components directory. Use `--model-path`,
+`--encoder-path`, `--vae-path` and `--components-path` to override paths at runtime.
+MOSS can reuse a FLUX.2 Klein VAE directory in FP32. For a Qwen BF16
+single-file VAE, keep the official Qwen-Image-2.1 `vae/config.json` under
+`components_path`. Without `vae_path`, the full `vae/` directory is loaded instead.
+
+Native Diffusers transformer and Transformers encoder checkpoints are also
+supported. INT8 linear weights use symmetric
+scalar or per-output floating-point scales (`weight_scale`, `weight.scale`,
+`scale_weight` or `scale` alongside `weight`). Weights stay INT8 in memory
+and are dequantized to BF16 for linear operations. The VAE is floating point.
+
+The components directory needs `transformer/config.json`, `text_encoder/config.json`,
+`scheduler/`, the VAE files described above, and either `tokenizer/` (MOSS) or
+`processor/` (Qwen). `sd-core` bundles the
+[OpenMOSS pipeline](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/blob/85975793d8b3d432f1b6e27f352abaa4c2a4c0d3/pipeline_moss_image.py)
+under the [Apache 2.0 license](src/sd_core/moss/LICENSE.OpenMOSS).
+No separate Python module or `PYTHONPATH` setup is required.
+
+```sh
+moss_int8_t2i --prompt 'An apple orchard'
+moss_int8_i2i --init-image apple.png --strength 0.5 --prompt 'An apple in watercolor'
+qwen21_int8_t2i --prompt 'An apple orchard'
+qwen21_int8_i2i --init-image apple.png --prompt 'Make the apple green'
+```
+
+MOSS denoises one initial image. Strength defaults to 0.75; 0 returns the
+fitted image and 1 starts from noise. Qwen uses native editing with up to ten
+ordered `--init-image` references instead of denoising strength.
+
 ## FastAPI router
 
 `sd_core.server.router` exposes one multipart `POST` endpoint for each CLI
-command: `/flux_fp8_t2i`, `/flux_fp8_i2i`, `/krea2_fp8_t2i`,
+command: `/moss_int8_t2i`, `/moss_int8_i2i`, `/qwen21_int8_t2i`,
+`/qwen21_int8_i2i`, `/flux_fp8_t2i`, `/flux_fp8_i2i`, `/krea2_fp8_t2i`,
 `/krea2_fp8_i2i`, `/sdxl_t2i`, `/sdxl_i2i`, `/minimax_fp8_t2v`,
 `/minimax_fp8_i2v`, `/upscale`, `/depth_map`, `/canny_edges`, `/pose_map`,
 and `/cleanup`. `POST /cleanup` releases cached models and GPU cache without
@@ -66,7 +109,7 @@ disable TunableOp. Unset conflicting `PYTORCH_TUNABLEOP_ENABLED` or
 
 ## Flux FP8 text-to-image and image-to-image
 
-Set `model_path = flux_models/flux_fp8.safetensors` in the preset.
+Set `model_path` to a local checkpoint such as `/path/to/transformer-fp8.safetensors`.
 The same search applies independently to Klein components in `flux_models/flux/`
 (`model_index.json`, `tokenizer`, `text_encoder`, `transformer`, `scheduler`, `vae`).
 Set `SD_FLUX_BASE_DIR` to use a different component directory.
@@ -76,15 +119,14 @@ uv run --extra rocm flux_fp8_t2i --prompt "A red apple" --seed 42 --output apple
 uv run --extra rocm flux_fp8_i2i --init-image apple.png --prompt "A green apple" --strength 0.5 --output green.png
 ```
 
-Use `--extra cuda` instead for NVIDIA. Both commands use the
-`flux_fp8` preset by default. Use `--config` and `--preset` to select another
+Use `--extra cuda` instead for NVIDIA. Use `--config` and `--preset` to select a
 Flux FP8 configuration. `--batch-size 2` writes `apple-1.png` and `apple-2.png`.
 
 ```python
 from sd_core import FluxPipeline
 from sd_models import TextToImageRequest
 
-pipeline = FluxPipeline.from_preset("flux_fp8")
+pipeline = FluxPipeline.from_preset("your-flux-preset")
 images = pipeline.t2i("A red apple on a wooden table", seed=42)
 images[0].save("apple.png")
 
@@ -114,25 +156,10 @@ pipelines directly. `run` and `execute` retain automatic selection for existing 
 
 ## Krea 2 FP8 text-to-image and image-to-image
 
-Use the local distilled checkpoint, Diffusers component directory (transformer
-config, scheduler and VAE), and Qwen3-VL encoder/tokenizer/processor directory:
-
-```ini
-[krea2_fp8]
-family = krea2
-model = krea2_fp8
-model_path = sd_models/krea2_fp8.safetensors
-components_path = sd_models/krea2
-encoder_path = sd_models/krea2_qwen3_vl_4b_abliterated
-width = 1024
-height = 1024
-steps = 8
-cfg = 0
-strength = 0.75
-batch_size = 1
-vae_tiling = true
-upscale = 1
-```
+Set `model_path` to a local distilled checkpoint, `components_path` to the
+Diffusers directory containing the transformer config, scheduler and VAE,
+and `encoder_path` to a standard Qwen3-VL-4B encoder, tokenizer and processor
+directory.
 
 ```bash
 uv run --extra rocm krea2_fp8_t2i --prompt "A red apple" --seed 42 --output apple.png
@@ -142,7 +169,7 @@ uv run --extra rocm krea2_fp8_i2i --prompt "A green apple" --init-image apple.pn
 ```python
 from sd_core import KreaPipeline
 
-pipeline = KreaPipeline.from_preset("krea2_fp8")
+pipeline = KreaPipeline.from_preset("your-krea-preset")
 images = pipeline.t2i("A red apple", seed=42)
 edited = pipeline.i2i("A green apple", init_image=images, strength=0.5, seed=42)
 ```
@@ -155,25 +182,8 @@ on the GPU. All Krea weights are loaded locally.
 
 ## SDXL text-to-image and image-to-image
 
-Add this section to the local, Git-ignored `.config/presets.ini` or pass `--config`:
-
-```ini
-[sdxl_juggernaut]
-family = sdxl
-model = juggernaut
-model_path = sd_models/juggernaut.safetensors
-save_pipeline = false
-width = 1024
-height = 1024
-steps = 30
-cfg = 7.0
-batch_size = 1
-vae_tiling = true
-scheduler = dpmpp_2m
-prediction_type = epsilon
-strength = 0.5
-negative_prompt =
-```
+Set `model_path` to a local SDXL checkpoint such as `/path/to/sdxl.safetensors`
+in `.config/presets.ini` or a configuration file supplied with `--config`.
 
 ```bash
 uv run --extra rocm sdxl_t2i --prompt "A red apple" --negative-prompt "blur" --seed 42 --output apple.png
@@ -183,7 +193,7 @@ uv run --extra rocm sdxl_i2i --prompt "A green apple" --init-image apple.png --s
 ```python
 from sd_core import SdxlPipeline
 
-pipeline = SdxlPipeline.from_preset("sdxl_juggernaut")
+pipeline = SdxlPipeline.from_preset("your-sdxl-preset")
 images = pipeline.t2i("A red apple", negative_prompt="blur", seed=42)
 edited = pipeline.i2i("A green apple", init_image=images[0], strength=0.5, seed=42)
 ```
@@ -210,19 +220,8 @@ reads nor writes a converted pipeline cache. Keep the original checkpoint in pla
 
 ## MiniMax-H3 text-to-video and first-frame image-to-video
 
-Add the following to `.config/presets.ini` or use `--config`:
-
-```ini
-[minimax_fp8]
-family = minimax
-model = minimax_fp8
-model_path = video_models/minimax_fp8.safetensors
-encoder_path = sd_models/krea2_qwen3_vl_4b_abliterated
-width = 960
-height = 544
-frames = 124
-steps = 50
-```
+Set `model_path` to the local video transformer checkpoint and `encoder_path`
+to the standard encoder directory in `.config/presets.ini` or use `--config`.
 
 The local transformer is a mixed ConvRot W4A8/INT8 checkpoint with compressed
 AdaLN, not arbitrary FP8 weights. The encoder directory must contain Qwen3-VL-4B,
@@ -246,7 +245,7 @@ The Python API returns one video as an ordered list of RGB Pillow frames.
 ```python
 from sd_core import MiniMaxPipeline
 
-pipeline = MiniMaxPipeline.from_preset("minimax_fp8")
+pipeline = MiniMaxPipeline.from_preset("your-minimax-preset")
 frames = pipeline.t2v("A sailboat on a lake", seed=42)
 edited = pipeline.i2v("The boat drifts right", init_image=frames[0], seed=42)
 ```
@@ -332,8 +331,8 @@ Outputs are RGB, in input order. The standalone API always returns a list.
 
 ## Advanced Workflows
 
-Run these examples from `sd-core` after configuring the
-relevant presets above. Set the path to the separate `llm` CLI and choose
+Run these examples from `sd-core` after replacing the placeholder preset names
+with your own. Set the path to the separate `llm` CLI and choose
 your GPU profile once per shell:
 
 ```bash
@@ -434,7 +433,7 @@ fixed and ask for a visual comparison, not just a preferred image.
 ```python
 from sd_core import FluxPipeline
 
-flux = FluxPipeline.from_preset("flux_fp8")
+flux = FluxPipeline.from_preset("your-flux-preset")
 source = Path("apple.png")
 edits = []
 for strength in (0.3, 0.6, 0.9):
@@ -486,7 +485,7 @@ Keep the drafts for human review. This requires the upscaler checkpoint above.
 from sd_core import SdxlPipeline, upscale
 
 brief = "A white sailboat on a misty lake, boat on the left, empty water on the right"
-sdxl = SdxlPipeline.from_preset("sdxl_juggernaut")
+sdxl = SdxlPipeline.from_preset("your-sdxl-preset")
 drafts = []
 for seed in (41, 42, 43):
     path = Path(f"draft-{seed}.png")

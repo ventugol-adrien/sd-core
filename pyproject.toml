@@ -1,6 +1,6 @@
 [project]
 name = "sd-core"
-version = "0.4.0"
+version = "0.6.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -47,6 +47,10 @@ server = [
 ]
 
 [project.scripts]
+moss_int8_t2i = "sd_core.cli:moss_int8_t2i"
+moss_int8_i2i = "sd_core.cli:moss_int8_i2i"
+qwen21_int8_t2i = "sd_core.cli:qwen21_int8_t2i"
+qwen21_int8_i2i = "sd_core.cli:qwen21_int8_i2i"
 flux_fp8_t2i = "sd_core.cli:flux_fp8_t2i"
 flux_fp8_i2i = "sd_core.cli:flux_fp8_i2i"
 krea2_fp8_t2i = "sd_core.cli:krea2_fp8_t2i"

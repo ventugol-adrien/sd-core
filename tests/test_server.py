@@ -23,6 +23,29 @@ class ServerTests(unittest.TestCase):
         content.seek(0)
         return "init-image", ("reference.png", content, "image/png")
 
+    def test_int8_generation_and_edit_routes(self):
+        for name, family in (("moss_int8", "MossPipeline"), ("qwen21_int8", "Qwen21Pipeline")):
+            for mode in ("t2i", "i2i"):
+                with self.subTest(name=name, mode=mode), patch(
+                    f"sd_core.server.{family}.from_preset"
+                ) as load:
+                    generate = getattr(load.return_value, mode)
+                    generate.return_value = [Image.new("RGB", (8, 6))]
+                    data = {"prompt": "apple", "model-path": "dit.safetensors"}
+                    if mode == "i2i" and name == "moss_int8":
+                        data["strength"] = "0.4"
+                    response = self.client.post(
+                        f"/{name}_{mode}", data=data,
+                        files=[self._upload()] if mode == "i2i" else None,
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(load.call_args.args[0], name)
+                    self.assertEqual(load.call_args.kwargs["model_path"], "dit.safetensors")
+                    if "strength" in data:
+                        self.assertEqual(load.call_args.kwargs["strength"], "0.4")
+                    if mode == "i2i":
+                        self.assertEqual(generate.call_args.kwargs["init_image"][0].size, (8, 6))
+
     def test_cleanup_releases_cached_models(self):
         with patch("sd_core.server.clear_model_cache") as clear:
             response = self.client.post("/cleanup")

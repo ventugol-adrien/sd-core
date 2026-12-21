@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Form, HTTPException
 from fastapi.responses import StreamingResponse
 from PIL import Image
 from pydantic import ValidationError
@@ -25,6 +25,7 @@ from sd_models.api import (
     image_options,
     image_to_image_options,
     image_response,
+    int8_options,
     map_response,
     minimax_options,
     overrides,
@@ -42,6 +43,8 @@ from sd_core.core.model_cache import activate_family, clear_model_cache
 from sd_core.flux.pipeline import FluxPipeline
 from sd_core.krea.pipeline import KreaPipeline
 from sd_core.minimax.pipeline import MiniMaxPipeline
+from sd_core.moss.pipeline import MossPipeline
+from sd_core.qwen21.pipeline import Qwen21Pipeline
 from sd_core.spatial import canny_edges as generate_canny_edges
 from sd_core.spatial import depth_map as generate_depth_map
 from sd_core.spatial import pose_map as generate_pose_map
@@ -74,6 +77,8 @@ def _load_pipeline(
 
 _DEFAULT_PRESETS: dict[type[Pipeline], str] = {
     FluxPipeline: "flux_fp8",
+    MossPipeline: "moss_int8",
+    Qwen21Pipeline: "qwen21_int8",
     KreaPipeline: "krea2_fp8",
     MiniMaxPipeline: "minimax_fp8",
     SdxlPipeline: "sdxl_juggernaut",
@@ -110,6 +115,53 @@ def flux_fp8_i2i(
         lambda: pipeline.i2i(form.prompt, init_image=images, seed=form.seed)
     )
     return image_response(result, form.output or "flux_fp8.png")
+
+
+@router.post("/moss_int8_t2i")
+def moss_int8_t2i(
+    form: Annotated[GenerationForm, Depends(generation_form)],
+    options: Annotated[dict[str, object], Depends(int8_options)],
+) -> StreamingResponse:
+    pipeline = _load_pipeline(MossPipeline, form, overrides(form.overrides(), options))
+    images = validate_call(lambda: pipeline.t2i(form.prompt, seed=form.seed))
+    return image_response(images, form.output or "moss_int8.png")
+
+
+@router.post("/moss_int8_i2i")
+def moss_int8_i2i(
+    form: Annotated[GenerationForm, Depends(generation_form)],
+    init_images: InitImages,
+    options: Annotated[dict[str, object], Depends(int8_options)],
+    strength: Annotated[float | None, Form()] = None,
+) -> StreamingResponse:
+    pipeline = _load_pipeline(
+        MossPipeline, form, overrides(form.overrides(), options, {"strength": strength})
+    )
+    images = [read_upload(upload) for upload in init_images]
+    result = validate_call(lambda: pipeline.i2i(form.prompt, init_image=images, seed=form.seed))
+    return image_response(result, form.output or "moss_int8.png")
+
+
+@router.post("/qwen21_int8_t2i")
+def qwen21_int8_t2i(
+    form: Annotated[GenerationForm, Depends(generation_form)],
+    options: Annotated[dict[str, object], Depends(int8_options)],
+) -> StreamingResponse:
+    pipeline = _load_pipeline(Qwen21Pipeline, form, overrides(form.overrides(), options))
+    images = validate_call(lambda: pipeline.t2i(form.prompt, seed=form.seed))
+    return image_response(images, form.output or "qwen21_int8.png")
+
+
+@router.post("/qwen21_int8_i2i")
+def qwen21_int8_i2i(
+    form: Annotated[GenerationForm, Depends(generation_form)],
+    init_images: InitImages,
+    options: Annotated[dict[str, object], Depends(int8_options)],
+) -> StreamingResponse:
+    pipeline = _load_pipeline(Qwen21Pipeline, form, overrides(form.overrides(), options))
+    images = [read_upload(upload) for upload in init_images]
+    result = validate_call(lambda: pipeline.i2i(form.prompt, init_image=images, seed=form.seed))
+    return image_response(result, form.output or "qwen21_int8.png")
 
 
 @router.post("/krea2_fp8_t2i")

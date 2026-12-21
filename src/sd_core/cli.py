@@ -11,6 +11,7 @@ from sd_models.cli import (
     flux_parser,
     generation_parser,
     image_inputs,
+    int8_parser,
     map_parser,
     minimax_parser,
     parser as generation_options_parser,
@@ -22,6 +23,8 @@ from sd_core.core.pipeline import DEFAULT_CONFIG, Pipeline
 from sd_core.flux.pipeline import FluxPipeline
 from sd_core.krea.pipeline import KreaPipeline
 from sd_core.minimax.pipeline import MiniMaxPipeline
+from sd_core.moss.pipeline import MossPipeline
+from sd_core.qwen21.pipeline import Qwen21Pipeline
 from sd_core.spatial import canny_edges as generate_canny_edges
 from sd_core.spatial import depth_map as generate_depth_map
 from sd_core.spatial import pose_map as generate_pose_map
@@ -82,6 +85,26 @@ def flux_fp8_i2i() -> None:
     pipeline, args = _load(parser, FluxPipeline)
     images = pipeline.i2i(args.prompt, init_image=args.init_image, seed=args.seed)
     _save(images, args.output)
+
+
+def moss_int8_t2i() -> None:
+    pipeline, args = _load(int8_parser("moss_int8_t2i", DEFAULT_CONFIG), MossPipeline)
+    _save(pipeline.t2i(args.prompt, seed=args.seed), args.output)
+
+
+def moss_int8_i2i() -> None:
+    pipeline, args = _load(int8_parser("moss_int8_i2i", DEFAULT_CONFIG), MossPipeline)
+    _save(pipeline.i2i(args.prompt, init_image=args.init_image, seed=args.seed), args.output)
+
+
+def qwen21_int8_t2i() -> None:
+    pipeline, args = _load(int8_parser("qwen21_int8_t2i", DEFAULT_CONFIG), Qwen21Pipeline)
+    _save(pipeline.t2i(args.prompt, seed=args.seed), args.output)
+
+
+def qwen21_int8_i2i() -> None:
+    pipeline, args = _load(int8_parser("qwen21_int8_i2i", DEFAULT_CONFIG), Qwen21Pipeline)
+    _save(pipeline.i2i(args.prompt, init_image=args.init_image, seed=args.seed), args.output)
 
 
 def krea2_fp8_t2i() -> None:
