@@ -1,5 +1,6 @@
 import io
 import unittest
+import weakref
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,27 @@ from sd_models import CannyRequest
 
 
 class SpatialMapTests(unittest.TestCase):
+    def test_cpu_estimator_is_released_after_success_and_failure(self):
+        references = []
+
+        class Estimator:
+            def __init__(self):
+                self.cycle = self
+                references.append(weakref.ref(self))
+
+            def __call__(self, image):
+                if len(references) == 2:
+                    raise RuntimeError("inference failed")
+                return image
+
+        image = Image.new("RGB", (32, 32))
+        with patch("sd_core.spatial.depth._load_da3_estimator", lambda device: Estimator()):
+            depth_map(image, device="cpu")
+            self.assertIsNone(references[0]())
+            with self.assertRaisesRegex(RuntimeError, "inference failed"):
+                depth_map(image, device="cpu")
+            self.assertIsNone(references[1]())
+
     def test_canny_edges_are_rgb_at_input_size(self):
         image = Image.new("RGB", (64, 48), "black")
         for x in range(16, 48):
@@ -52,12 +74,24 @@ class SpatialMapTests(unittest.TestCase):
             ) as load_v2,
             redirect_stdout(output),
         ):
-            estimator = _load_depth_estimator()
+            estimator = _load_depth_estimator("cpu")
 
         self.assertIs(estimator, fallback)
-        load_da3.assert_called_once_with()
-        load_v2.assert_called_once_with()
+        load_da3.assert_called_once_with("cpu")
+        load_v2.assert_called_once_with("cpu")
         self.assertIn("falling back to Depth Anything V2 Large", output.getvalue())
+
+    @patch("sd_core.spatial.depth._load_da3_estimator")
+    @patch("torch.cuda.is_available")
+    def test_depth_device_selection(self, available, load):
+        available.return_value = True
+        _load_depth_estimator("gpu")
+        load.assert_called_once_with("cuda")
+        available.return_value = False
+        _load_depth_estimator()
+        load.assert_called_with("cpu")
+        with self.assertRaisesRegex(ValueError, "CUDA or ROCm"):
+            _load_depth_estimator("gpu")
 
     def test_da3_depth_image_normalizes_near_white_and_far_black(self):
         image = Image.new("RGB", (2, 2))
@@ -80,7 +114,7 @@ class SpatialMapTests(unittest.TestCase):
 
         self.assertEqual(result.size, image.size)
         self.assertEqual(result.mode, "L")
-        estimator.assert_called_once_with()
+        estimator.assert_called_once_with("auto")
         estimator.return_value.assert_called_once()
 
     @patch("sd_core.spatial.pose._load_pose_detector")

@@ -153,8 +153,9 @@ def _save_map(image: Image.Image, output: Path) -> None:
 
 def depth_map() -> None:
     parser = _map_parser("Generate a depth map", "depth.png")
+    parser.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
     args = parser.parse_args()
-    _save_map(generate_depth_map(args.image), args.output)
+    _save_map(generate_depth_map(args.image, device=args.device), args.output)
 
 
 def _canny_parser() -> ArgumentParser:

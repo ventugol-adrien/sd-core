@@ -48,6 +48,7 @@ from sd_core.qwen21.pipeline import Qwen21Pipeline
 from sd_core.spatial import canny_edges as generate_canny_edges
 from sd_core.spatial import depth_map as generate_depth_map
 from sd_core.spatial import pose_map as generate_pose_map
+from sd_core.spatial.depth import DepthDevice
 from sd_core.sdxl.pipeline import SdxlPipeline
 from sd_core.tasks.upscale import upscale as upscale_images
 
@@ -326,11 +327,21 @@ def upscale(
 def depth_map(
     image: SingleImageUpload,
     form: Annotated[ImageOutputForm, Depends(depth_form)],
+    device: Annotated[DepthDevice, Form()] = "auto",
 ) -> StreamingResponse:
-    activate_family("depth_map")
+    if device != "cpu":
+        activate_family("depth_map")
     source = read_upload(image)
-    result = validate_call(lambda: generate_depth_map(source))
+    result = validate_call(lambda: generate_depth_map(source, device=device))
     return map_response(result, form.output)
+
+
+@router.post("/depth_map/cpu")
+def cpu_depth_map(
+    image: SingleImageUpload,
+    form: Annotated[ImageOutputForm, Depends(depth_form)],
+) -> StreamingResponse:
+    return depth_map(image, form, device="cpu")
 
 
 @router.post("/canny_edges")

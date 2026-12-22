@@ -364,10 +364,15 @@ uv sync --extra cuda --extra spatial
 Each command takes one image and writes one map:
 
 ```bash
-uv run --extra rocm --extra spatial depth_map input.png --output depth.png
+uv run --extra rocm --extra spatial depth_map input.png --device cpu --output depth.png
 uv run --extra rocm --extra spatial canny_edges input.png --output edges.png
 uv run --extra rocm --extra spatial pose_map input.png --output pose.png
 ```
+
+Depth maps accept `--device auto|cpu|gpu` (also `sd-router depth_map` or the
+`device` form field on `POST /depth_map`). `auto` prefers CUDA/ROCm when
+available. `gpu` requires it. `cpu` keeps the worker's cached GPU model in
+place. The same choice applies if DA3 falls back to V2.
 
 Canny thresholds default to 100 and 200 and can be overridden with
 `--low-threshold` and `--high-threshold`. DA3-LARGE is preferred when the
@@ -382,7 +387,7 @@ Canny does not require model weights.
 ```python
 from sd_core import canny_edges, depth_map, pose_map
 
-depth = depth_map("input.png")
+depth = depth_map("input.png", device="cpu")
 edges = canny_edges("input.png")
 pose = pose_map("input.png")
 ```

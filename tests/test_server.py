@@ -23,6 +23,23 @@ class ServerTests(unittest.TestCase):
         content.seek(0)
         return "init-image", ("reference.png", content, "image/png")
 
+    def test_cpu_depth_does_not_evict_cached_gpu_model(self):
+        with (
+            patch("sd_core.server.activate_family") as activate,
+            patch("sd_core.server.generate_depth_map", return_value=Image.new("L", (8, 6))) as depth,
+        ):
+            response = self.client.post(
+                "/depth_map", data={"device": "cpu"}, files={"image": self._upload()[1]}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(depth.call_args.kwargs["device"], "cpu")
+            response = self.client.post(
+                "/depth_map/cpu", data={"device": "gpu"}, files={"image": self._upload()[1]}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(depth.call_args.kwargs["device"], "cpu")
+            activate.assert_not_called()
+
     def test_int8_generation_and_edit_routes(self):
         for name, family in (("moss_int8", "MossPipeline"), ("qwen21_int8", "Qwen21Pipeline")):
             for mode in ("t2i", "i2i"):
