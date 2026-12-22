@@ -1,3 +1,4 @@
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +26,39 @@ class RuntimeTests(unittest.TestCase):
             "[rocm]\ntunableop = true\ntunableop_path = ~/sd/results.csv\n"
             "tunableop_tuning = false\n"
         )
+
+    def test_llm_offload_is_opt_in_and_environment_wins(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SD_MOSS_LLM_OFFLOAD", None)
+            self.assertFalse(runtime.moss_llm_offload())
+            self.config.write_text("[env]\nSD_MOSS_LLM_OFFLOAD = true\n")
+            self.assertTrue(runtime.moss_llm_offload())
+            os.environ["SD_MOSS_LLM_OFFLOAD"] = "0"
+            self.assertFalse(runtime.moss_llm_offload())
+
+    def test_moss_residency_is_opt_in_and_environment_wins(self):
+        with patch.dict(os.environ):
+            os.environ.pop("SD_MOSS_FULL_RESIDENCY", None)
+            self.assertFalse(runtime.moss_full_residency())
+            self.config.write_text("[env]\nSD_MOSS_FULL_RESIDENCY = true\n")
+            runtime.initialize_runtime()
+            self.assertFalse(self.tunable.mock_calls)
+            self.assertTrue(runtime.moss_full_residency())
+            os.environ["SD_MOSS_FULL_RESIDENCY"] = "0"
+            self.assertFalse(runtime.moss_full_residency())
+            os.environ["SD_MOSS_FULL_RESIDENCY"] = "invalid"
+            with self.assertRaises(ValueError):
+                runtime.moss_full_residency()
+
+    def test_profile_switch_is_read_per_request(self):
+        with patch.dict(os.environ), patch.object(runtime, "GPUProfile") as profile:
+            os.environ.pop("SD_GPU_PROFILE", None)
+            self.config.write_text("[env]\nSD_GPU_PROFILE = true\n")
+            runtime.profile_generation("moss")
+            profile.assert_called_once()
+            os.environ["SD_GPU_PROFILE"] = "0"
+            with runtime.profile_generation("moss"):
+                profile.assert_called_once()
 
     def test_read_only_requires_cache_and_loads_once(self):
         with patch.dict("os.environ", HOME=str(self.root)):

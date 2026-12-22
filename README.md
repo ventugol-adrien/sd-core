@@ -24,11 +24,19 @@ MOSS can reuse a FLUX.2 Klein VAE directory in FP32. For a Qwen BF16
 single-file VAE, keep the official Qwen-Image-2.1 `vae/config.json` under
 `components_path`. Without `vae_path`, the full `vae/` directory is loaded instead.
 
+MOSS accepts ComfyUI transformers with fused QKV projections and ConvRot
+metadata stored per layer or in the safetensors header.
+Qwen-Image-2.1 accepts ComfyUI transformers with fused `img_mlp.gate_up`
+weights, per-row scales and ConvRot markers.
 Native Diffusers transformer and Transformers encoder checkpoints are also
 supported. INT8 linear weights use symmetric
 scalar or per-output floating-point scales (`weight_scale`, `weight.scale`,
-`scale_weight` or `scale` alongside `weight`). Weights stay INT8 in memory
-and are dequantized to BF16 for linear operations. The VAE is floating point.
+`scale_weight` or `scale` alongside `weight`). Weights stay INT8 in memory.
+On ROCm with the Comfy Kitchen HIP backend, linear layers with input widths
+divisible by 16 use dynamic INT8 activation quantization and BF16 output.
+This can change results for the same seed. Set `SD_NATIVE_INT8=0` in the
+inference worker environment before startup to restore BF16 computation.
+CPU, CUDA and unsupported shapes retain the BF16 path. The VAE is floating point.
 
 The components directory needs `transformer/config.json`, `text_encoder/config.json`,
 `scheduler/`, the VAE files described above, and either `tokenizer/` (MOSS) or
@@ -86,6 +94,92 @@ curl -X POST http://localhost:8000/sd/flux_fp8_i2i \
   -F prompt="A green apple" -F seed=42 -F strength=0.5 \
   -F init-image=@apple.png --output green.png
 ```
+
+## MOSS sampler
+
+Both MOSS generation and editing accept `--sampler euler` (default) or
+`--sampler dpmpp_2m`. Set `sampler = dpmpp_2m` in a MOSS preset to change
+its default. Both use the native MOSS noise schedule. For a visual comparison,
+keep the preset, prompt, seed, CFG and step count fixed and save separate files.
+
+## MOSS Triton kernels
+
+Set `SD_MOSS_TRITON = true` under `[env]` in the runtime INI to fuse BF16
+RMS normalization, modulation and SiTU in MOSS denoising blocks. Requires
+Triton and a supported GPU; tested on ROCm. Compilation adds first-use latency
+and small numerical differences can affect fixed-seed output. The setting is
+read per generation. `SD_MOSS_TRITON=0` in the worker environment overrides
+the file and restores eager PyTorch (the default).
+
+`SD_MOSS_PACKED_QKV = true` keeps fused INT8 QKV checkpoint weights packed
+for one projection instead of three. With `SD_MOSS_TRITON` it also fuses
+BF16 rotary embedding operations before PyTorch SDPA on 128-wide heads.
+Separate projections remain supported. Changing the packing flag reloads
+the cached MOSS pipeline. Both flags default to off.
+
+## MOSS GPU profiling
+
+Install `sd-instruments` with `sd_instruments.gpu` in the worker environment.
+Set `SD_GPU_PROFILE = true` under `[env]` in the runtime INI to print a GPU
+timing summary per MOSS pipeline call. The worker environment takes precedence;
+`SD_GPU_PROFILE=0` disables profiling (default). The flag is read per request.
+Model loading, image-to-image input preparation and file encoding are excluded.
+Compare `self_ms` across ranges; `total_ms` includes nested work.
+
+## MOSS GPU residency
+
+MOSS uses model CPU offload by default. To keep the encoder, transformer and
+VAE on the GPU between requests, set this in `.config/runtime.ini` (or the
+file selected by `SD_RUNTIME`):
+
+```ini
+[env]
+SD_MOSS_FULL_RESIDENCY = true
+```
+
+The worker environment overrides this setting (`SD_MOSS_FULL_RESIDENCY=0`
+restores offload). MOSS checks the flag when selecting a cached pipeline.
+Switching families or calling `/cleanup` still releases it. Allow VRAM for
+activations in addition to the weights, especially at larger resolutions.
+
+To keep only the transformer and VAE resident, set both `SD_MOSS_FULL_RESIDENCY = true`
+and `SD_MOSS_ENCODER_CPU_OFFLOAD = true` in `[env]`. The local encoder moves to
+the GPU once for positive and negative prompts, then returns to CPU before
+denoising. Allow GPU space for the encoder during conditioning and host RAM
+between requests. This option defaults to false and has no effect with
+llama.cpp conditioning or ordinary model CPU offload.
+
+### Optional MOSS conditioning through llama.cpp
+
+For both text-to-image and image-to-image, use the updated `sd-models` and
+the [llm](https://github.com/ventugol-adrien/llm) package with
+`LLMEngine.embed_tokens` in the inference environment. For local development,
+use `uv run --with-editable ../../llm ...` from this checkout. Configure the
+`qwen3.5-9b-moss` unpooled preset described in the llm README. A containerized
+worker needs access to the llama-server socket (`SOCK`); do not point it at
+an OpenAI-only gateway.
+
+```ini
+; runtime.ini
+[env]
+SD_MOSS_LLM_OFFLOAD = true
+```
+
+Override the default in an individual MOSS section of `presets.ini`:
+
+```ini
+llm_offload = true
+llm_model = qwen3.5-9b-moss
+```
+
+Explicit `llm_offload` wins over the process environment, then the runtime
+file. Omit it to inherit; the default is false. Local mode requires
+`encoder_path`. External mode skips the local encoder entirely, retaining
+the MOSS tokenizer and chat template for both positive and negative prompts.
+Use a matching Qwen3.5-9B vocabulary and final hidden states (4096 values per
+token). A different GGUF or quantization can change outputs at the same seed.
+Changing the encoder selects a different pipeline cache entry. Failures do
+not silently load a second encoder.
 
 ## ROCm TunableOp
 

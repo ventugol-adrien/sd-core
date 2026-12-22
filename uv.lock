@@ -1123,7 +1123,7 @@ wheels = [
 
 [[package]]
 name = "sd-core"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
@@ -1199,7 +1199,7 @@ provides-extras = ["cuda", "rocm", "spatial", "server"]
 
 [[package]]
 name = "sd-models"
-version = "0.4.0"
+version = "0.6.0"
 source = { editable = "../sd-models" }
 dependencies = [
     { name = "pillow" },

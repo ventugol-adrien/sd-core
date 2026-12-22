@@ -1,10 +1,29 @@
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sd_models import Qwen21Settings
 
 from sd_core.core.model_cache import cached_model
 from sd_core.core.utils import resolve_model_path
+
+if TYPE_CHECKING:
+    import torch
+
+
+def _transformer_keys(state: dict[str, "torch.Tensor"]) -> dict[str, "torch.Tensor"]:
+    # ComfyUI stores SwiGLU gate rows before up rows; Diffusers separates them.
+    for key in list(state):
+        if not key.startswith("transformer_blocks.") or ".img_mlp.gate_up." not in key:
+            continue
+        tensor = state.pop(key)
+        if key.endswith(".comfy_quant") or tensor.numel() == 1:
+            gate = up = tensor
+        else:
+            gate, up = tensor.chunk(2, dim=0)
+        state[key.replace(".gate_up.", ".gate_layer.")] = gate
+        state[key.replace(".gate_up.", ".proj.")] = up
+    return state
 
 
 def _vae_key(key: str) -> str:
@@ -87,7 +106,7 @@ def _build(root: Path, model: Path, encoder: Path, vae_path: Path, tiling: bool)
         )
     pipe = QwenImage21Pipeline(
         processor=Qwen3VLProcessor.from_pretrained(root / "processor", local_files_only=True),
-        transformer=load_int8(denoiser, model),
+        transformer=load_int8(denoiser, model, remap=_transformer_keys),
         text_encoder=load_int8(language_model, encoder, remap=_encoder_keys),
         scheduler=FlowMatchEulerDiscreteScheduler.from_pretrained(
             root / "scheduler", local_files_only=True,

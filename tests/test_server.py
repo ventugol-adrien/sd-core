@@ -32,6 +32,8 @@ class ServerTests(unittest.TestCase):
                     generate = getattr(load.return_value, mode)
                     generate.return_value = [Image.new("RGB", (8, 6))]
                     data = {"prompt": "apple", "model-path": "dit.safetensors"}
+                    if name == "moss_int8":
+                        data["sampler"] = "dpmpp_2m"
                     if mode == "i2i" and name == "moss_int8":
                         data["strength"] = "0.4"
                     response = self.client.post(
@@ -41,10 +43,24 @@ class ServerTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(load.call_args.args[0], name)
                     self.assertEqual(load.call_args.kwargs["model_path"], "dit.safetensors")
+                    if name == "moss_int8":
+                        self.assertEqual(load.call_args.kwargs["sampler"], "dpmpp_2m")
                     if "strength" in data:
                         self.assertEqual(load.call_args.kwargs["strength"], "0.4")
                     if mode == "i2i":
                         self.assertEqual(generate.call_args.kwargs["init_image"][0].size, (8, 6))
+
+    def test_unsupported_family_sampler_returns_validation_error(self):
+        from sd_models import MossSettings
+
+        with patch("sd_core.server.MossPipeline.from_preset") as load:
+            load.side_effect = lambda preset, config, **options: MossSettings.model_validate({
+                "family": "moss", "model": "moss_int8", "model_path": "dit",
+                "encoder_path": "encoder", "components_path": "components", **options,
+            })
+            response = self.client.post("/moss_int8_t2i", data={"prompt": "apple", "sampler": "native"})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"][0]["loc"], ["sampler"])
 
     def test_cleanup_releases_cached_models(self):
         with patch("sd_core.server.clear_model_cache") as clear:

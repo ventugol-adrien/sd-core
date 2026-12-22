@@ -1,6 +1,6 @@
 [project]
 name = "sd-core"
-version = "0.6.0"
+version = "0.7.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -8,7 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "sd-models>=0.3,<1",
+    "sd-models>=0.6,<1",
     "accelerate==1.12.0",
     "compel==2.4.0",
     "comfy-kitchen==0.2.33",
@@ -42,7 +42,7 @@ spatial = [
     "opencv-python-headless==4.13.0.92",
 ]
 server = [
-    "sd-models[fastapi]>=0.1.0",
+    "sd-models[fastapi]>=0.6,<1",
     "uvicorn>=0.34,<1",
 ]
 

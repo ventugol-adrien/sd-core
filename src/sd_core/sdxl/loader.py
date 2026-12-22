@@ -71,7 +71,7 @@ def load_pipeline(settings: SdxlSettings) -> StableDiffusionXLPipeline:
     options: dict[str, str | bool] = {"prediction_type": settings.prediction_type}
     if settings.prediction_type == "v_prediction":
         options.update(rescale_betas_zero_snr=True, timestep_spacing="trailing")
-    if settings.scheduler == "euler":
+    if settings.sampler == "euler":
         pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config, **options)
     else:
         pipe.scheduler = DPMSolverMultistepScheduler.from_config(

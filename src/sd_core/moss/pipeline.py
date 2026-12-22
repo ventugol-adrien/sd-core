@@ -5,6 +5,7 @@ from sd_models import ImageToImageRequest, MossSettings, TextToImageRequest
 from sd_models.models import ImageSource
 
 from sd_core.core.pipeline import ImagePipeline
+from sd_core.core.runtime import profile_generation
 from sd_core.core.utils import inference_scope, prepare_image, resolve_seed
 from sd_core.moss.loader import load_pipeline
 
@@ -73,16 +74,18 @@ class MossPipeline(ImagePipeline[MossSettings]):
             latents = None
             if initial is not None and settings.strength < 1:
                 pipe, latents = _moss_edit(pipe, initial, settings, generator)
-            result = pipe(
-                prompt=request.prompt,
-                negative_prompt=settings.negative_prompt,
-                width=settings.width,
-                height=settings.height,
-                num_inference_steps=settings.steps,
-                num_images_per_prompt=settings.batch_size,
-                generator=generator,
-                latents=latents,
-                guidance_scale=settings.cfg,
-                uncond_skip_layers=[22],
-            )
+            with profile_generation("moss"):
+                result = pipe(
+                    prompt=request.prompt,
+                    negative_prompt=settings.negative_prompt,
+                    width=settings.width,
+                    height=settings.height,
+                    num_inference_steps=settings.steps,
+                    num_images_per_prompt=settings.batch_size,
+                    generator=generator,
+                    latents=latents,
+                    guidance_scale=settings.cfg,
+                    sampler=settings.sampler,
+                    uncond_skip_layers=[22],
+                )
         return self._finish(result.images, settings)

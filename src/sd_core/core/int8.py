@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,6 +16,7 @@ class Int8Linear(nn.Module):
         super().__init__()
         self.in_features = layer.in_features
         self.out_features = layer.out_features
+        self.native = os.getenv("SD_NATIVE_INT8", "1") != "0"
         self.bias = layer.bias
         self.register_buffer("qweight", torch.empty_like(layer.weight, dtype=torch.int8))
         self.register_buffer("scale", scale)
@@ -25,6 +27,18 @@ class Int8Linear(nn.Module):
         return self.qweight.to(torch.bfloat16) * self.scale.to(torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self.native and torch.version.hip and x.is_cuda
+            and self.in_features % 16 == 0 and x.numel() > 0
+        ):
+            import comfy_kitchen as ck
+
+            if ck.registry.is_available("hip"):
+                return ck.int8_linear(
+                    x.to(torch.bfloat16), self.qweight, self.scale, bias=self.bias,
+                    out_dtype=torch.bfloat16, convrot=bool(self.rotation),
+                    convrot_groupsize=self.rotation or 256,
+                )
         if self.rotation:
             x = _rotate(x, self.rotation)
         return F.linear(x.to(torch.bfloat16), self.weight, self.bias)

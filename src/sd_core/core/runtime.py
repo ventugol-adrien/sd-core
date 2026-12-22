@@ -1,5 +1,6 @@
 import os
 from configparser import ConfigParser
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Lock
 
@@ -8,6 +9,53 @@ DEFAULT_RUNTIME = Path(os.environ.get(
 ))
 _lock = Lock()
 _initialized = False
+
+
+def _runtime_flag(key: str) -> bool:
+    parser = ConfigParser(interpolation=None)
+    if key in os.environ:
+        parser.read_dict({"env": {key: os.environ[key]}})
+    elif DEFAULT_RUNTIME.is_file():
+        with DEFAULT_RUNTIME.open(encoding="utf-8") as source:
+            parser.read_file(source)
+    return parser.getboolean("env", key, fallback=False)
+
+
+def moss_llm_offload() -> bool:
+    return _runtime_flag("SD_MOSS_LLM_OFFLOAD")
+
+
+def moss_encoder_cpu_offload() -> bool:
+    return _runtime_flag("SD_MOSS_ENCODER_CPU_OFFLOAD")
+
+
+def moss_full_residency() -> bool:
+    return _runtime_flag("SD_MOSS_FULL_RESIDENCY")
+
+
+def moss_triton() -> bool:
+    return _runtime_flag("SD_MOSS_TRITON")
+
+
+def moss_packed_qkv() -> bool:
+    return _runtime_flag("SD_MOSS_PACKED_QKV")
+
+
+try:
+    from sd_instruments.gpu import GPUProfile, gpu_range
+except ModuleNotFoundError as exc:
+    if exc.name not in {"sd_instruments", "sd_instruments.gpu"}:
+        raise
+    gpu_range = nullcontext
+    GPUProfile = None
+
+
+def profile_generation(label: str):
+    if not _runtime_flag("SD_GPU_PROFILE"):
+        return nullcontext()
+    if GPUProfile is None:
+        raise RuntimeError("SD_GPU_PROFILE requires sd-instruments with GPU profiling support")
+    return GPUProfile(label, report=lambda message: print(message, flush=True))
 
 
 def initialize_runtime() -> None:
@@ -29,6 +77,8 @@ def _configure_rocm(config: Path) -> None:
     parser = ConfigParser(interpolation=None)
     with config.open(encoding="utf-8") as source:
         parser.read_file(source)
+    if not parser.has_section("rocm"):
+        return
     enabled = parser.getboolean("rocm", "tunableop")
     tunable.enable(enabled)
     if tunable.is_enabled() != enabled:

@@ -36,13 +36,14 @@ inference pipeline is not a release requirement.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
-from diffusers import AutoencoderKLFlux2, DiffusionPipeline, FlowMatchEulerDiscreteScheduler
+from diffusers import AutoencoderKLFlux2, DiffusionPipeline, DPMSolverMultistepScheduler, FlowMatchEulerDiscreteScheduler
 from diffusers.schedulers.scheduling_utils import SchedulerMixin  # Required by custom-component discovery.
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.image_processor import VaeImageProcessor
@@ -51,6 +52,8 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.pipelines.pipeline_utils import ImagePipelineOutput
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import AutoModel, AutoTokenizer
+
+from sd_core.core.runtime import gpu_range, moss_triton
 
 
 class _RMSNorm(nn.Module):
@@ -82,12 +85,18 @@ def _rotate(x, rope):
     return x * cos + torch.cat((-b, a), -1) * sin
 
 
-def _attention(q, k, v, rope, heads):
+def _attention(q, k, v, rope, heads, use_triton=False):
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
-    q = _rotate(q.reshape(shape), rope).transpose(1, 2)
-    k = _rotate(k.reshape(shape), rope).transpose(1, 2)
-    v = v.reshape(shape).transpose(1, 2)
-    return F.scaled_dot_product_attention(q.to(v.dtype), k.to(v.dtype), v).transpose(1, 2).flatten(2)
+    rotate = _rotate
+    if use_triton and shape[-1] == 128:
+        from sd_core.moss.fused import rotate
+
+    with gpu_range("rope"):
+        q = rotate(q.reshape(shape), rope).transpose(1, 2)
+        k = rotate(k.reshape(shape), rope).transpose(1, 2)
+        v = v.reshape(shape).transpose(1, 2)
+    with gpu_range("sdpa"):
+        return F.scaled_dot_product_attention(q.to(v.dtype), k.to(v.dtype), v).transpose(1, 2).flatten(2)
 
 
 class _TextBlock(nn.Module):
@@ -135,17 +144,52 @@ class _Block(nn.Module):
         self.proj['ffn_up_gate'] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj['ffn_down'] = nn.Linear(ffn_dim, dim, bias=False)
 
-    def forward(self, x, rope, modulation):
+    def forward(self, x, rope, modulation, use_triton=False):
+        if use_triton:
+            from sd_core.moss import fused
+
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
-        dtype = self.proj['q'].weight.dtype
-        y = y.to(dtype)
-        q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
-        k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj['o'](_attention(q, k, self.proj['v'](y), rope, self.heads)) * gate_a[:, None]
-        y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
-        hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
-        return x + self.proj['ffn_down'](_situ(hidden, gate)) * gate_f[:, None]
+        with gpu_range("norm_mod"):
+            if use_triton:
+                y = fused.rms(x, self.norm1.weight, scale_a, shift_a)
+            else:
+                y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
+        with gpu_range("dtype"):
+            packed = 'qkv' in self.proj
+            dtype = torch.bfloat16 if packed else self.proj['q'].weight.dtype
+            y = y.to(dtype)
+        with gpu_range("qkvo"):
+            if packed:
+                q, k, v = self.proj['qkv'](y).chunk(3, -1)
+                q, k = q.contiguous(), k.contiguous()
+            else:
+                q, k, v = (self.proj[name](y) for name in 'qkv')
+        with gpu_range("qk_norm"):
+            q = q.unflatten(-1, (self.heads, -1))
+            k = k.unflatten(-1, (self.heads, -1))
+            q = (fused.rms(q, self.q_norm.weight) if use_triton else self.q_norm(q)).flatten(2)
+            k = (fused.rms(k, self.k_norm.weight) if use_triton else self.k_norm(k)).flatten(2)
+        attention = _attention(q, k, v, rope, self.heads, use_triton=use_triton and packed)
+        del v
+        with gpu_range("qkvo"):
+            out = self.proj['o'](attention)
+            del attention
+        with gpu_range("residual"):
+            x = x + out * gate_a[:, None]
+            del out
+        with gpu_range("norm_mod"):
+            if use_triton:
+                y = fused.rms(x, self.norm2.weight, scale_f, shift_f)
+            else:
+                y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
+        with gpu_range("ffn_up"):
+            hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
+        with gpu_range("situ"):
+            activated = fused.situ(hidden, gate) if use_triton else _situ(hidden, gate)
+        with gpu_range("ffn_down"):
+            out = self.proj['ffn_down'](activated)
+        with gpu_range("residual"):
+            return x + out * gate_f[:, None]
 
 
 class _RoPE(nn.Module):
@@ -217,7 +261,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
         return self.load_state_dict(state_dict, strict=True)
 
     def forward(self, hidden_states, timestep, encoder_hidden_states,
-                encoder_attention_mask=None, return_dict=True, skip_layers=None):
+                encoder_attention_mask=None, return_dict=True, skip_layers=None, use_triton=False):
         skip_layers = _validate_skip_layers(skip_layers, len(self.layers))
         if hidden_states.ndim != 4 or hidden_states.shape[1] != self.config.latent_channels:
             raise ValueError('hidden_states must be [B, latent_channels, H, W].')
@@ -252,7 +296,7 @@ class MOSSImageTransformer(ModelMixin, ConfigMixin):
             x = torch.cat((video, text), 1)
             for layer_index, layer in enumerate(self.layers):
                 if layer_index not in skip_layers:
-                    x = layer(x, rope, mod[index:index + 1])
+                    x = layer(x, rope, mod[index:index + 1], use_triton=use_triton)
             x = self.final_norm_video(x[:, :height * width].to(self.final_norm_video.weight.dtype))
             x = x * (1 + head[index:index + 1, 1, None]) + head[index:index + 1, 0, None]
             x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
@@ -287,7 +331,52 @@ class MOSSImageScheduler(FlowMatchEulerDiscreteScheduler):
         super().set_timesteps(device=device, sigmas=sigmas.tolist())
 
 
+def _sampler(schedule: MOSSImageScheduler, name: str):
+    if name == "euler":
+        return schedule
+    if name != "dpmpp_2m":
+        raise ValueError(f"Unknown MOSS sampler: {name}")
+    # Solver history is request-local. Keep the exact snapped grid, including
+    # the shortened schedule for image editing, rather than shifting it twice.
+    solver = DPMSolverMultistepScheduler(
+        num_train_timesteps=schedule.config.num_train_timesteps,
+        prediction_type="flow_prediction", use_flow_sigmas=True,
+        algorithm_type="dpmsolver++", solver_order=2, solver_type="midpoint",
+    )
+    solver.set_timesteps(len(schedule.timesteps), device=schedule.timesteps.device)
+    solver.timesteps = schedule.timesteps
+    solver.sigmas = schedule.sigmas
+    return solver
+
+
+async def _llm_states(model: str, tokens: list[int]) -> torch.Tensor:
+    try:
+        from llm import LLMEngine
+    except ModuleNotFoundError as exc:
+        if exc.name != "llm":
+            raise
+        raise RuntimeError("MOSS llm_offload requires the ventugol-adrien/llm package") from exc
+
+    if not hasattr(LLMEngine, "embed_tokens"):
+        raise RuntimeError("MOSS llm_offload requires llm with LLMEngine.embed_tokens")
+    engine = LLMEngine()
+    try:
+        rows = await engine.embed_tokens(tokens, model=model)
+    finally:
+        await engine.close()
+    return torch.tensor(rows, dtype=torch.bfloat16)
+
+
 class MOSSImagePipeline(DiffusionPipeline):
+    llm_model: str | None = None
+    offload_encoder = False
+
+    @property
+    def _execution_device(self):
+        if self.offload_encoder:
+            return self.transformer.device
+        return super()._execution_device
+
     model_cpu_offload_seq = 'text_encoder->transformer->vae'
     _optional_components = ['text_encoder', 'tokenizer', 'vae']
 
@@ -312,7 +401,7 @@ class MOSSImagePipeline(DiffusionPipeline):
 
     @torch.no_grad()
     def encode_prompt(self, prompt, max_sequence_length=4096):
-        if self.text_encoder is None or self.tokenizer is None:
+        if (self.text_encoder is None and self.llm_model is None) or self.tokenizer is None:
             raise ValueError('Text encoder/tokenizer required for string prompts.')
         prompts = [prompt] if isinstance(prompt, str) else list(prompt)
         if not prompts or not all(isinstance(p, str) for p in prompts):
@@ -324,9 +413,16 @@ class MOSSImagePipeline(DiffusionPipeline):
                 [{'role': 'user', 'content': value}], tokenize=False,
                 add_generation_prompt=True, enable_thinking=True)
             inputs = self.tokenizer(formatted, return_tensors='pt', truncation=True,
-                                    max_length=max_sequence_length).to(self._execution_device)
-            output = self.text_encoder(**inputs, use_cache=False, return_dict=True)
-            rows.append(output.last_hidden_state[0])
+                                    max_length=max_sequence_length)
+            if self.llm_model is not None:
+                tokens = inputs.input_ids[0].tolist()
+                states = asyncio.run(_llm_states(self.llm_model, tokens))
+                if states.shape != (len(tokens), self.transformer.config.text_dim):
+                    raise ValueError(f"Unexpected MOSS token embedding shape: {states.shape}")
+                rows.append(states.to(self._execution_device))
+            else:
+                output = self.text_encoder(**inputs.to(self._execution_device), use_cache=False, return_dict=True)
+                rows.append(output.last_hidden_state[0])
         length = max(row.shape[0] for row in rows)
         embeds = rows[0].new_zeros(len(rows), length, rows[0].shape[-1])
         mask = torch.zeros(len(rows), length, device=embeds.device, dtype=torch.bool)
@@ -342,7 +438,7 @@ class MOSSImagePipeline(DiffusionPipeline):
                  negative_prompt_embeds=None, negative_prompt_attention_mask=None,
                  max_sequence_length=4096, output_type='pil', return_dict=True,
                  uncond_skip_layers=(22,), slg_layers=None, slg_scale=0.0,
-                 slg_start=0.0, slg_stop=1.0):
+                 slg_start=0.0, slg_stop=1.0, sampler="euler"):
         """Generate images with optional full-block skipping (zero-based indices).
 
         uncond_skip_layers defaults to (22,) and replaces CFG's negative-prompt
@@ -377,9 +473,28 @@ class MOSSImagePipeline(DiffusionPipeline):
         if (prompt is None) == (prompt_embeds is None):
             raise ValueError('Provide exactly one of prompt and prompt_embeds.')
         device = self._execution_device
-        if prompt_embeds is None:
-            prompt_embeds, prompt_attention_mask = self.encode_prompt(prompt, max_sequence_length)
-        batch = prompt_embeds.shape[0]
+        do_cfg = guidance_scale != 1.0
+        move_encoder = self.offload_encoder and (
+            prompt_embeds is None or (do_cfg and negative_prompt_embeds is None)
+        )
+        try:
+            if move_encoder:
+                self.text_encoder.to(device)
+            if prompt_embeds is None:
+                with gpu_range("prompt"):
+                    prompt_embeds, prompt_attention_mask = self.encode_prompt(prompt, max_sequence_length)
+            batch = prompt_embeds.shape[0]
+            if do_cfg and negative_prompt_embeds is None:
+                negatives = [negative_prompt] * batch if isinstance(negative_prompt, str) else negative_prompt
+                if len(negatives) != batch:
+                    raise ValueError('negative_prompt must match prompt batch size.')
+                with gpu_range("negative_prompt"):
+                    negative_prompt_embeds, negative_prompt_attention_mask = self.encode_prompt(negatives, max_sequence_length)
+        finally:
+            if move_encoder:
+                self.text_encoder.to("cpu")
+                torch.cuda.empty_cache()
+
         def prepare(embeds, mask):
             if embeds.ndim != 3 or embeds.shape[0] != batch:
                 raise ValueError('Prompt embeddings must be [B, S, C] with matching batch size.')
@@ -388,13 +503,7 @@ class MOSSImagePipeline(DiffusionPipeline):
             return (embeds.to(device).repeat_interleave(num_images_per_prompt, 0),
                     mask.to(device).repeat_interleave(num_images_per_prompt, 0))
         positive, positive_mask = prepare(prompt_embeds, prompt_attention_mask)
-        do_cfg = guidance_scale != 1.0
         if do_cfg:
-            if negative_prompt_embeds is None:
-                negatives = [negative_prompt] * batch if isinstance(negative_prompt, str) else negative_prompt
-                if len(negatives) != batch:
-                    raise ValueError('negative_prompt must match prompt batch size.')
-                negative_prompt_embeds, negative_prompt_attention_mask = self.encode_prompt(negatives, max_sequence_length)
             negative, negative_mask = prepare(negative_prompt_embeds, negative_prompt_attention_mask)
         shape = (batch * num_images_per_prompt, self.transformer.config.latent_channels, height // 16, width // 16)
         if latents is None:
@@ -405,24 +514,29 @@ class MOSSImagePipeline(DiffusionPipeline):
         else:
             latents = latents.to(device=device, dtype=torch.float32)
         self.scheduler.set_timesteps(num_inference_steps, device=device)
+        solver = _sampler(self.scheduler, sampler)
         num_steps = len(self.scheduler.timesteps)
+        options = {"use_triton": True} if moss_triton() else {}
         for step_index, timestep in enumerate(self.progress_bar(self.scheduler.timesteps)):
             skip_active = slg_start <= step_index / num_steps < slg_stop
             # CFG must combine fp32 predictions, even when the DiT runs in bf16.
             # Converting only the combined velocity would preserve rounding errors.
-            prediction = self.transformer(latents, timestep, positive, positive_mask).sample.float()
+            with gpu_range("conditional"):
+                prediction = self.transformer(latents, timestep, positive, positive_mask, **options).sample.float()
             conditional = prediction
             if do_cfg:
                 skip_kwargs = {'skip_layers': uncond_skip_layers} if uncond_skip_layers and skip_active else {}
-                uncond = self.transformer(latents, timestep, negative, negative_mask, **skip_kwargs).sample.float()
+                with gpu_range("unconditional"):
+                    uncond = self.transformer(latents, timestep, negative, negative_mask, **skip_kwargs, **options).sample.float()
                 prediction = uncond + guidance_scale * (prediction - uncond)
             if slg_layers and slg_scale > 0 and skip_active:
                 skipped = self.transformer(
-                    latents, timestep, positive, positive_mask, skip_layers=slg_layers).sample.float()
+                    latents, timestep, positive, positive_mask, skip_layers=slg_layers, **options).sample.float()
                 if not do_cfg:
                     prediction = skipped
                 prediction = prediction + slg_scale * (conditional - skipped)
-            latents = self.scheduler.step(prediction, timestep, latents, return_dict=False)[0]
+            with gpu_range("scheduler"):
+                latents = solver.step(prediction, timestep, latents, return_dict=False)[0]
         if output_type == 'latent':
             images = latents
         else:
@@ -434,7 +548,9 @@ class MOSSImagePipeline(DiffusionPipeline):
             z = z * (bn.running_var + eps).sqrt().to(z).view(1, -1, 1, 1) + bn.running_mean.to(z).view(1, -1, 1, 1)
             b, c, h, w = z.shape
             z = z.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, 2 * h, 2 * w)
-            images = self.vae.decode(z, return_dict=False)[0].clamp(-1, 1)
-            images = self.image_processor.postprocess(images, output_type=output_type)
+            with gpu_range("vae"):
+                images = self.vae.decode(z, return_dict=False)[0].clamp(-1, 1)
+            with gpu_range("postprocess"):
+                images = self.image_processor.postprocess(images, output_type=output_type)
         self.maybe_free_model_hooks()
         return ImagePipelineOutput(images=images) if return_dict else (images,)
